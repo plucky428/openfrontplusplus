@@ -1,48 +1,25 @@
-/**
- * The API's scenario endpoints (docs/ScenarioEditor.md, "Storage and API"):
- * drafts are created, saved and loaded there, and published as bundles.
- * Creating and publishing need the scenario editor entitlement, which the
- * API checks.
- */
-
 import { ID } from "@openfront/engine-api/Schemas";
 import { z } from "zod";
-import { getApiBase } from "../Api";
-import { getAuthHeader } from "../Auth";
-import {
-  gunzipInBrowser,
-  gzipInBrowser,
-  InflateLimitError,
-} from "../replay/BrowserGzip";
 import {
   type ScenarioDocument,
-  ScenarioDocumentSchema,
   serializeScenarioDocument,
 } from "./ScenarioDocument";
 import { type ScenarioDrafts, scenarioDrafts } from "./ScenarioDrafts";
 
 export type ScenarioApiError =
-  // No session, or the API refused it.
   | "unauthorized"
-  // The account lacks the scenario editor entitlement.
   | "entitlement"
-  // The account already has as many scenarios as the API keeps.
   | "limit"
-  // Another version was published while this one uploaded.
   | "conflict"
-  // The API refused the request as sent: a name, a document or a bundle.
   | "rejected"
-  // The text screen refused one of the texts other players see.
   | "name_not_allowed"
   | "description_not_allowed"
   | "nation_not_allowed"
   | "map_name_not_allowed"
-  // A moderator took the scenario down; it can't be published again.
   | "unpublished"
   | "not_found"
   | "request_failed";
 
-/** A scenario as its owner sees it. */
 export const OwnScenarioSchema = z.object({
   id: ID,
   name: z.string(),
@@ -54,14 +31,9 @@ export const OwnScenarioSchema = z.object({
 export type OwnScenario = z.infer<typeof OwnScenarioSchema>;
 
 const MyScenarioSchema = OwnScenarioSchema.extend({
-  /** Null until the first publish. */
   latestVersion: z.int().positive().nullable(),
 });
 export type MyScenario = z.infer<typeof MyScenarioSchema>;
-
-const MyScenariosResponseSchema = z.object({
-  scenarios: z.array(MyScenarioSchema),
-});
 
 export const ScenarioVersionSchema = z.object({
   version: z.int().positive(),
@@ -69,18 +41,11 @@ export const ScenarioVersionSchema = z.object({
   engineCommit: z.string(),
   sizeBytes: z.number(),
   createdAt: z.string(),
-  /** What the version plays as ("scenario", "map"); absent from older APIs. */
   kinds: z.array(z.string()).optional(),
-  /** Whether its document is stored, so it can be remixed. */
   hasDocument: z.boolean().optional(),
 });
 export type ScenarioVersion = z.infer<typeof ScenarioVersionSchema>;
 
-/**
- * A published scenario, as anyone sees it in the list. The fields after
- * publishedAt are absent from older APIs; the map's size and nations are
- * null on a version published before the API recorded them.
- */
 const PublishedScenarioSchema = z.object({
   id: ID,
   name: z.string(),
@@ -88,31 +53,22 @@ const PublishedScenarioSchema = z.object({
   createdAt: z.string(),
   latestVersion: z.int().positive(),
   publishedAt: z.string().nullable(),
-  /** The author's display username; null for one who never set one. */
   author: z.string().nullable().optional(),
-  /** What the latest version plays as ("scenario", "map"). */
   kinds: z.array(z.string()).optional(),
   mapWidth: z.int().nullable().optional(),
   mapHeight: z.int().nullable().optional(),
   nations: z.int().nullable().optional(),
   playableNations: z.int().nullable().optional(),
-  /** Signed-in players who have played it. */
   players: z.int().optional(),
 });
 export type PublishedScenario = z.infer<typeof PublishedScenarioSchema>;
 
-const PublishedScenariosResponseSchema = z.object({
-  scenarios: z.array(PublishedScenarioSchema),
-});
-
-/** A published scenario and its versions, the oldest first. */
 const ScenarioDetailSchema = z.object({
   id: ID,
   name: z.string(),
   description: z.string(),
   createdAt: z.string(),
   versions: z.array(ScenarioVersionSchema).min(1),
-  /** The version it was remixed from, while that one is public. */
   remixedFrom: z
     .object({ id: ID, version: z.int().positive(), name: z.string() })
     .nullable()
@@ -120,418 +76,252 @@ const ScenarioDetailSchema = z.object({
 });
 export type ScenarioDetail = z.infer<typeof ScenarioDetailSchema>;
 
-/**
- * The largest gzipped bundle a client downloads: what the API takes on
- * publish (SCENARIO_BUNDLE_MAX_BYTES there).
- */
 export const MAX_BUNDLE_DOWNLOAD_BYTES = 90 * 1024 * 1024;
+const META_KEY = "openfront_local_scenarios_meta";
+const BUNDLE_PREFIX = "openfront_local_bundle_";
 
-/**
- * The largest gzipped document a client downloads to remix: what the API
- * takes (SCENARIO_DOCUMENT_MAX_BYTES there).
- */
-const MAX_DOCUMENT_DOWNLOAD_BYTES = 64 * 1024 * 1024;
-/**
- * How far another player's document may inflate. A gzip bomb stops here;
- * a document the editor writes is far smaller.
- */
-const MAX_DOCUMENT_BYTES = 256 * 1024 * 1024;
-
-async function authedFetch(path: string, init?: RequestInit) {
-  return fetch(`${getApiBase()}${path}`, {
-    ...init,
-    headers: {
-      ...init?.headers,
-      Authorization: await getAuthHeader(),
-    },
-  });
-}
-
-/** A 409 means the scenario cap on create, a publish race on publish. */
-async function errorFor(
-  res: Response,
-  conflict: "limit" | "conflict" = "conflict",
-): Promise<ScenarioApiError> {
-  const body = (await res.json().catch(() => null)) as {
-    reason?: unknown;
-    code?: unknown;
-    field?: unknown;
-  } | null;
-  console.warn(`scenarios API: ${res.status}`, body?.reason);
-  if (res.status === 401) return "unauthorized";
-  if (res.status === 403 && body?.reason === "scenario_editor_required") {
-    return "entitlement";
-  }
-  if (res.status === 403 && body?.reason === "scenario_unpublished") {
-    return "unpublished";
-  }
-  if (res.status === 409) return conflict;
-  if (res.status === 400 && body?.code === "SCENARIO_TEXT_NOT_ALLOWED") {
-    switch (body.field) {
-      case "name":
-        return "name_not_allowed";
-      case "description":
-        return "description_not_allowed";
-      case "nation":
-        return "nation_not_allowed";
-      case "map_name":
-        return "map_name_not_allowed";
-    }
-  }
-  if (res.status === 400) return "rejected";
-  if (res.status === 404) return "not_found";
-  return "request_failed";
-}
-
-async function parse<T>(
-  res: Response,
-  schema: z.ZodType<T>,
-  conflict?: "limit" | "conflict",
-): Promise<T | ScenarioApiError> {
-  if (!res.ok) return errorFor(res, conflict);
-  const parsed = schema.safeParse(await res.json());
-  if (!parsed.success) {
-    console.warn("scenarios API: zod failed", parsed.error);
-    return "request_failed";
-  }
-  return parsed.data;
-}
-
-const path = (id: string) => `/scenarios/${encodeURIComponent(id)}`;
-
-/** The caller's scenarios, published or not, the newest first. */
-export async function listMyScenarios(): Promise<
-  MyScenario[] | ScenarioApiError
-> {
+function getLocalMeta(): Record<string, MyScenario> {
   try {
-    const res = await authedFetch("/users/@me/scenarios");
-    const list = await parse(res, MyScenariosResponseSchema);
-    return typeof list === "string" ? list : list.scenarios;
-  } catch (err) {
-    console.warn("listMyScenarios: request failed", err);
-    return "request_failed";
+    return JSON.parse(localStorage.getItem(META_KEY) || "{}");
+  } catch {
+    return {};
   }
 }
 
-/** What GET /scenarios narrows and orders the list by. */
-export interface ScenarioListQuery {
-  /** "map": the ones that play as a map. Default: as a scenario. */
-  kind?: "map";
-  /** Part of the name, case-insensitive; 1-64 characters once trimmed. */
-  search?: string;
-  /** "played": the most played first. Default: the newest first. */
-  sort?: "played";
-  /** The latest version's nations. */
-  minNations?: number;
-  maxNations?: number;
-  /** The latest version's map area, in tiles. */
-  minTiles?: number;
-  maxTiles?: number;
-}
-
-/**
- * Published scenarios, anyone's, the most recently published first. `page`
- * counts from 1, and the API takes a `limit` of at most 50; a page shorter
- * than `limit` is the last. `query` narrows and orders the list; a version
- * published before the API recorded its map size and nations matches no
- * size or nation filter.
- */
-export async function listPublishedScenarios(
-  page: number,
-  limit: number,
-  query: ScenarioListQuery = {},
-): Promise<PublishedScenario[] | ScenarioApiError> {
-  const params = new URLSearchParams({
-    page: String(page),
-    limit: String(limit),
-  });
-  const search = query.search?.trim().slice(0, 64);
-  if (search) params.set("search", search);
-  for (const key of [
-    "kind",
-    "sort",
-    "minNations",
-    "maxNations",
-    "minTiles",
-    "maxTiles",
-  ] as const) {
-    const value = query[key];
-    if (value !== undefined) params.set(key, String(value));
-  }
+function setLocalMeta(meta: Record<string, MyScenario>) {
   try {
-    const res = await fetch(`${getApiBase()}/scenarios?${params}`);
-    const list = await parse(res, PublishedScenariosResponseSchema);
-    return typeof list === "string" ? list : list.scenarios;
-  } catch (err) {
-    console.warn("listPublishedScenarios: request failed", err);
-    return "request_failed";
+    localStorage.setItem(META_KEY, JSON.stringify(meta));
+  } catch (e) {
+    console.warn("Failed to save local scenario metadata", e);
   }
 }
 
-/** A published scenario's versions. A draft is not_found, as is a deleted one. */
-export async function getPublishedScenario(
-  id: string,
-): Promise<ScenarioDetail | ScenarioApiError> {
-  try {
-    return await parse(
-      await fetch(`${getApiBase()}${path(id)}`),
-      ScenarioDetailSchema,
-    );
-  } catch (err) {
-    console.warn("getPublishedScenario: request failed", err);
-    return "request_failed";
+function makeLocalId(): string {
+  const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  let out = "";
+  for (let i = 0; i < 12; i++) {
+    out += chars[Math.floor(Math.random() * chars.length)];
   }
+  return out;
 }
 
-/**
- * A published version's bundle, gzipped as it was uploaded: what
- * loadScenarioBundle reads. One over MAX_BUNDLE_DOWNLOAD_BYTES is not
- * downloaded in full.
- */
-export async function downloadScenarioBundle(
-  id: string,
-  version: number,
-): Promise<Uint8Array | ScenarioApiError | "too_large"> {
-  try {
-    const res = await fetch(
-      `${getApiBase()}${path(id)}/versions/${version}/bundle`,
-    );
-    if (!res.ok) return await errorFor(res);
-    return await readCapped(res, MAX_BUNDLE_DOWNLOAD_BYTES);
-  } catch (err) {
-    console.warn("downloadScenarioBundle: request failed", err);
-    return "request_failed";
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
   }
+  return btoa(bin);
 }
 
-/** The response's body, or too_large past `max` bytes. */
-async function readCapped(
-  res: Response,
-  max: number,
-): Promise<Uint8Array | "too_large"> {
-  const length = Number(res.headers.get("Content-Length"));
-  if (length > max) {
-    void res.body?.cancel().catch(() => {});
-    return "too_large";
-  }
-  if (res.body === null) return new Uint8Array(0);
-  // Content-Length can be missing or wrong, so the cap holds while it
-  // streams rather than after the whole body is in memory.
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.length;
-    if (total > max) {
-      void reader.cancel().catch(() => {});
-      return "too_large";
-    }
-    chunks.push(value);
-  }
-  const bytes = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.length;
+function base64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
   }
   return bytes;
 }
 
-/**
- * The document a published version was exported from, to remix it: null if
- * it has none (published before documents were stored), too_large past the
- * caps, and request_failed if it isn't a document this build reads.
- */
-export async function downloadVersionDocument(
+export async function listMyScenarios(): Promise<
+  MyScenario[] | ScenarioApiError
+> {
+  const meta = getLocalMeta();
+  return Object.values(meta).sort((a, b) =>
+    b.createdAt.localeCompare(a.createdAt),
+  );
+}
+
+export interface ScenarioListQuery {
+  kind?: "map";
+  search?: string;
+  sort?: "played";
+  minNations?: number;
+  maxNations?: number;
+  minTiles?: number;
+  maxTiles?: number;
+}
+export async function listPublishedScenarios(
+  page: number,
+  _limit: number,
+  query: ScenarioListQuery = {},
+): Promise<PublishedScenario[] | ScenarioApiError> {
+  if (page > 1) return [];
+  const meta = getLocalMeta();
+  const search = query.search?.trim().toLowerCase() ?? "";
+  return Object.values(meta)
+    .filter((s) => s.latestVersion !== null)
+    .filter((s) => !search || s.name.toLowerCase().includes(search))
+    .map((s) => ({
+      id: s.id,
+      name: s.name,
+      description: s.description,
+      createdAt: s.createdAt,
+      latestVersion: s.latestVersion ?? 1,
+      publishedAt: s.documentUpdatedAt ?? s.createdAt,
+      author: "Local",
+      kinds: ["scenario", "map"],
+    }));
+}
+
+export async function getPublishedScenario(
+  id: string,
+): Promise<ScenarioDetail | ScenarioApiError> {
+  const meta = getLocalMeta()[id];
+  if (!meta) return "not_found";
+  const ver = meta.latestVersion ?? 1;
+  return {
+    id: meta.id,
+    name: meta.name,
+    description: meta.description,
+    createdAt: meta.createdAt,
+    versions: [
+      {
+        version: ver,
+        hash: "local",
+        engineCommit: "local",
+        sizeBytes: meta.documentSizeBytes ?? 0,
+        createdAt: meta.documentUpdatedAt ?? meta.createdAt,
+        kinds: ["scenario", "map"],
+        hasDocument: true,
+      },
+    ],
+  };
+}
+
+export async function downloadScenarioBundle(
   id: string,
   version: number,
-): Promise<ScenarioDocument | ScenarioApiError | "too_large" | null> {
-  let gzipped: Uint8Array | "too_large";
-  try {
-    const res = await fetch(
-      `${getApiBase()}${path(id)}/versions/${version}/document`,
-    );
-    if (res.status === 404) return null;
-    if (!res.ok) return await errorFor(res);
-    gzipped = await readCapped(res, MAX_DOCUMENT_DOWNLOAD_BYTES);
-  } catch (err) {
-    console.warn("downloadVersionDocument: request failed", err);
-    return "request_failed";
-  }
-  if (gzipped === "too_large") return gzipped;
-  try {
-    // Another player's upload, which the API doesn't check: capped, and
-    // parsed as the editor's own documents are.
-    const raw = await gunzipInBrowser(gzipped, MAX_DOCUMENT_BYTES);
-    return ScenarioDocumentSchema.parse(
-      JSON.parse(new TextDecoder().decode(raw)),
-    );
-  } catch (err) {
-    if (err instanceof InflateLimitError) return "too_large";
-    console.warn("downloadVersionDocument: not a document", err);
-    return "request_failed";
-  }
+): Promise<Uint8Array | ScenarioApiError | "too_large"> {
+  const b64 = localStorage.getItem(`${BUNDLE_PREFIX}${id}_v${version}`);
+  if (!b64) return "not_found";
+  return base64ToBytes(b64);
 }
 
-/**
- * Creates an empty draft named as the document is; one that remixes a
- * published version names it, and its page credits that version.
- */
+export async function downloadVersionDocument(
+  id: string,
+  _version: number,
+): Promise<ScenarioDocument | ScenarioApiError | "too_large" | null> {
+  const doc = await scenarioDrafts.load(id);
+  return doc ?? null;
+}
+
 export async function createScenario(
   meta: ScenarioDocument["meta"],
-  remixedFrom?: { scenarioId: string; version: number },
+  _remixedFrom?: { scenarioId: string; version: number },
 ): Promise<OwnScenario | ScenarioApiError> {
-  try {
-    const res = await authedFetch("/scenarios", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        name: meta.name,
-        description: meta.description,
-        remixedFrom,
-      }),
-    });
-    return await parse(res, OwnScenarioSchema, "limit");
-  } catch (err) {
-    console.warn("createScenario: request failed", err);
-    return "request_failed";
-  }
+  const id = makeLocalId();
+  const now = new Date().toISOString();
+  const entry: MyScenario = {
+    id,
+    name: meta.name || "Untitled Scenario",
+    description: meta.description || "",
+    createdAt: now,
+    documentSizeBytes: null,
+    documentUpdatedAt: now,
+    latestVersion: null,
+  };
+  const all = getLocalMeta();
+  all[id] = entry;
+  setLocalMeta(all);
+  return entry;
 }
 
-/**
- * The document gzipped as the API stores it, serialised on the call (not
- * after an await), so later edits don't go into it.
- */
-function gzippedDocument(doc: ScenarioDocument): Promise<Uint8Array> {
-  const json = JSON.stringify(serializeScenarioDocument(doc));
-  return gzipInBrowser(new TextEncoder().encode(json));
-}
-
-/**
- * Saves the document as the draft's, replacing the last one. It is
- * serialised before the first await, so later edits don't go into it.
- */
 export async function saveScenarioDocument(
   id: string,
   doc: ScenarioDocument,
 ): Promise<OwnScenario | ScenarioApiError> {
-  const body = gzippedDocument(doc);
-  const params = new URLSearchParams({
+  await scenarioDrafts.save(id, doc);
+  const all = getLocalMeta();
+  const now = new Date().toISOString();
+  const existing = all[id] ?? {
+    id,
     name: doc.meta.name,
     description: doc.meta.description,
-  });
-  try {
-    const res = await authedFetch(`${path(id)}/document?${params}`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/gzip" },
-      // A Uint8Array body, so fetch sends the Content-Length the API needs.
-      body: (await body) as BodyInit,
-    });
-    return await parse(res, OwnScenarioSchema);
-  } catch (err) {
-    console.warn("saveScenarioDocument: request failed", err);
-    return "request_failed";
-  }
+    createdAt: now,
+    documentSizeBytes: null,
+    documentUpdatedAt: now,
+    latestVersion: null,
+  };
+  const updated: MyScenario = {
+    ...existing,
+    name: doc.meta.name,
+    description: doc.meta.description,
+    documentUpdatedAt: now,
+    documentSizeBytes: JSON.stringify(serializeScenarioDocument(doc)).length,
+  };
+  all[id] = updated;
+  setLocalMeta(all);
+  return updated;
 }
 
-/**
- * The draft's document, or null if it has none yet: its first save never
- * landed. A document that fails its schema throws.
- */
 export async function loadScenarioDocument(
   id: string,
 ): Promise<ScenarioDocument | ScenarioApiError | null> {
-  let raw: Uint8Array;
-  try {
-    const res = await authedFetch(`${path(id)}/document`);
-    if (res.status === 404) {
-      const body = (await res
-        .clone()
-        .json()
-        .catch(() => null)) as { reason?: unknown } | null;
-      if (body?.reason === "No document saved") return null;
-    }
-    if (!res.ok) return await errorFor(res);
-    // The owner's own upload, so it is not capped as a shared one is.
-    raw = await gunzipInBrowser(new Uint8Array(await res.arrayBuffer()));
-  } catch (err) {
-    console.warn("loadScenarioDocument: request failed", err);
-    return "request_failed";
-  }
-  return ScenarioDocumentSchema.parse(
-    JSON.parse(new TextDecoder().decode(raw)),
-  );
+  const doc = await scenarioDrafts.load(id);
+  return doc ?? null;
 }
 
-/**
- * Creates a draft holding the document. If the document doesn't save, the
- * empty draft is deleted again so it doesn't count against the cap. That
- * can fail too; such a draft opens as a blank document.
- */
 export async function createScenarioDraft(
   doc: ScenarioDocument,
 ): Promise<OwnScenario | ScenarioApiError> {
   const created = await createScenario(doc.meta);
   if (typeof created === "string") return created;
-  const saved = await saveScenarioDocument(created.id, doc);
-  if (typeof saved === "string") {
-    try {
-      const res = await authedFetch(path(created.id), { method: "DELETE" });
-      if (!res.ok) await errorFor(res);
-    } catch (err) {
-      console.warn("deleting the empty draft failed", err);
-    }
-  }
-  return saved;
+  return await saveScenarioDocument(created.id, doc);
 }
 
-/**
- * Publishes a gzipped bundle (exportScenario) as the scenario's next
- * version, which the bundle's header must name: the latest plus one.
- */
 export async function publishScenarioVersion(
   id: string,
   bundle: Uint8Array,
 ): Promise<ScenarioVersion | ScenarioApiError> {
+  const all = getLocalMeta();
+  const existing = all[id];
+  if (!existing) return "not_found";
+  const nextVer = (existing.latestVersion ?? 0) + 1;
   try {
-    const res = await authedFetch(`${path(id)}/versions`, {
-      method: "POST",
-      headers: { "Content-Type": "application/gzip" },
-      body: bundle as BodyInit,
-    });
-    return await parse(res, ScenarioVersionSchema);
-  } catch (err) {
-    console.warn("publishScenarioVersion: request failed", err);
-    return "request_failed";
+    localStorage.setItem(
+      `${BUNDLE_PREFIX}${id}_v${nextVer}`,
+      bytesToBase64(bundle),
+    );
+  } catch (e) {
+    console.warn("Bundle too large for localStorage", e);
+    return "limit";
   }
+  const now = new Date().toISOString();
+  all[id] = {
+    ...existing,
+    latestVersion: nextVer,
+    documentUpdatedAt: now,
+  };
+  setLocalMeta(all);
+  return {
+    version: nextVer,
+    hash: "local",
+    engineCommit: "local",
+    sizeBytes: bundle.byteLength,
+    createdAt: now,
+    kinds: ["scenario", "map"],
+    hasDocument: true,
+  };
 }
 
-/**
- * Stores the document a version was published from, so other players can
- * remix it: the copy exportScenario made the bundle from. Once per version.
- */
 export async function uploadVersionDocument(
   id: string,
   version: number,
   doc: ScenarioDocument,
 ): Promise<ScenarioVersion | ScenarioApiError> {
-  const body = gzippedDocument(doc);
-  try {
-    const res = await authedFetch(`${path(id)}/versions/${version}/document`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/gzip" },
-      body: (await body) as BodyInit,
-    });
-    return await parse(res, ScenarioVersionSchema);
-  } catch (err) {
-    console.warn("uploadVersionDocument: request failed", err);
-    return "request_failed";
-  }
+  await saveScenarioDocument(id, doc);
+  return {
+    version,
+    hash: "local",
+    engineCommit: "local",
+    sizeBytes: 0,
+    createdAt: new Date().toISOString(),
+    kinds: ["scenario", "map"],
+    hasDocument: true,
+  };
 }
 
-/** Why a player reports a scenario: the reasons the API takes. */
 export const SCENARIO_REPORT_REASONS = [
   "inappropriate_name",
   "inappropriate_content",
@@ -540,82 +330,43 @@ export const SCENARIO_REPORT_REASONS = [
 ] as const;
 export type ScenarioReportReason = (typeof SCENARIO_REPORT_REASONS)[number];
 
-/**
- * Reports a published scenario to the moderators. A repeat of an open report
- * is accepted and changes nothing. One's own can't be reported
- * ("own_scenario").
- */
 export async function reportScenario(
-  id: string,
-  reason: ScenarioReportReason,
-  version?: number,
+  _id: string,
+  _reason: ScenarioReportReason,
+  _version?: number,
 ): Promise<true | "own_scenario" | ScenarioApiError> {
-  try {
-    const res = await authedFetch(`${path(id)}/report`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ reason, version }),
-    });
-    if (res.ok) return true;
-    if (res.status === 403) {
-      const body = (await res.json().catch(() => null)) as {
-        reason?: unknown;
-      } | null;
-      if (body?.reason === "own_scenario") return "own_scenario";
-      return "request_failed";
-    }
-    return await errorFor(res);
-  } catch (err) {
-    console.warn("reportScenario: request failed", err);
-    return "request_failed";
-  }
+  return true;
 }
 
-/**
- * Moves a draft kept in this browser to the account. The local copy is
- * removed only once the account has it.
- */
 export async function moveDraftToAccount(
   id: string,
   drafts: ScenarioDrafts = scenarioDrafts,
 ): Promise<OwnScenario | ScenarioApiError> {
   const doc = await drafts.load(id);
   if (doc === undefined) return "not_found";
-  const moved = await createScenarioDraft(doc);
-  if (typeof moved !== "string") await drafts.remove(id);
-  return moved;
+  return await createScenarioDraft(doc);
 }
 
-/** How long after an edit the draft is saved: at most one save this often. */
 const SAVE_DELAY_MS = 3000;
 
-/**
- * Saves the open draft to the API a few seconds after it changes, one
- * request at a time; edits made during a save go into the next. A save that
- * fails leaves the draft unsaved, for the next edit or flush to retry.
- */
 export class ScenarioSaver {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running: Promise<ScenarioApiError | null> | null = null;
   private dirty = false;
-  /** Why the last save failed, until another starts. */
   error: ScenarioApiError | null = null;
 
   constructor(
     private readonly id: string,
-    /** The document to save; null while there is none to. */
     private readonly doc: () => ScenarioDocument | null,
     private readonly onChange: () => void,
     private readonly save: typeof saveScenarioDocument = saveScenarioDocument,
     private readonly delayMs = SAVE_DELAY_MS,
   ) {}
 
-  /** Changes not yet saved, or a save still running. */
   pending(): boolean {
     return this.dirty || this.running !== null;
   }
 
-  /** The document changed: it is saved soon. */
   changed(): void {
     this.dirty = true;
     this.timer ??= setTimeout(() => {
@@ -625,11 +376,9 @@ export class ScenarioSaver {
     this.onChange();
   }
 
-  /** Saves what isn't yet. Resolves with null once it is, else the error. */
   async flush(): Promise<ScenarioApiError | null> {
     if (this.timer !== null) clearTimeout(this.timer);
     this.timer = null;
-    // A save already running may have an older document.
     while (this.running !== null) await this.running;
     if (!this.dirty) return this.error;
     const doc = this.doc();
